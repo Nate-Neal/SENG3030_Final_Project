@@ -1,0 +1,6 @@
+**/.pio/
+**/.vscode/
+**/include/config.h
+**/.env
+**/.venv/
+__pycache__/
