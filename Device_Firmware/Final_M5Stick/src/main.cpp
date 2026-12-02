@@ -239,9 +239,12 @@ void ensureMqtt(unsigned long now)
 }
 
 
-// Microphone sample buffer.
-// A permanent buffer is required because recording is asynchronous.
-static int16_t micSamples[240] = {};
+// Audio recording settings.
+static constexpr size_t AUDIO_SAMPLE_COUNT = 8000;
+static constexpr uint32_t AUDIO_SAMPLE_RATE = 16000;
+
+// Stores half a second of recorded audio.
+static int16_t micSamples[AUDIO_SAMPLE_COUNT] = {};
 
 // Atomic flag used to communicate recording completion.
 static std::atomic<bool> micSamplesReady{ false };
@@ -346,9 +349,6 @@ void publishReadings()
 
     // Update the internal motion sensor.
     bool haveImu = M5.Imu.update();
-
-    // Retrieve the latest microphone peak amplitude.
-    float micPeak = readMicPeak();
 
     // Track successful and attempted MQTT publications.
     unsigned int sent = 0;
@@ -468,16 +468,6 @@ void publishReadings()
     );
     ++attempted;
 
-    // Publish microphone peak amplitude when available.
-    if (micPeak >= 0)
-    {
-        sent += publishNumber(
-            "microphone/peak",
-            micPeak
-        );
-        ++attempted;
-    }
-
     // Publish device uptime in milliseconds.
     sent += publishWhole(
         "uptime_ms",
@@ -486,14 +476,15 @@ void publishReadings()
     ++attempted;
 
     // Report the number of accepted MQTT publications.
+    
     Serial.printf(
-        "Report: MQTT %u/%u topics; SHT %s; QMP %s; MIC %s\n",
+        "Report: MQTT %u/%u topics; SHT %s; QMP %s\n",
         sent,
         attempted,
         haveSht ? "OK" : "WAIT",
-        haveQmp ? "OK" : "WAIT",
-        micPeak >= 0 ? "OK" : "WAIT"
+        haveQmp ? "OK" : "WAIT"
     );
+
 }
 
 
