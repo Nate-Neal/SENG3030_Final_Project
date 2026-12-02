@@ -267,7 +267,7 @@ static float latestMicPeak = -1;
 void onMicBufferFinished(void*, void* data, size_t count)
 {
     // Verify the buffer address and expected sample count.
-    if (data == micSamples && count == 240)
+    if (data == micSamples && count == AUDIO_SAMPLE_COUNT)
     {
         micSamplesReady.store(
             true,
@@ -606,6 +606,44 @@ void loop()
 {
     // Update device state and button information.
     M5.update();
+
+    if (M5.BtnA.wasClicked())
+    {
+        if (!micOK)
+        {
+            Serial.println("Audio: microphone unavailable");
+        }
+        else if (!micPending)
+        {
+            micSamplesReady.store(false, std::memory_order_release);
+
+            if (M5.Mic.record(
+                    micSamples,
+                    AUDIO_SAMPLE_COUNT,
+                    AUDIO_SAMPLE_RATE))
+            {
+                micPending = true;
+                Serial.println("Audio: recording started");
+            }
+            else
+            {
+                Serial.println("Audio: recording failed");
+            }
+        }
+    }
+
+    // Check whether recording has finished.
+    if (micPending &&
+        micSamplesReady.exchange(false, std::memory_order_acquire))
+    {
+        micPending = false;
+
+        Serial.printf(
+            "Audio: ready (%u samples, %u bytes)\n",
+            (unsigned)AUDIO_SAMPLE_COUNT,
+            (unsigned)sizeof(micSamples)
+        );
+    }
 
     // Turn sensor sending ON or OFF.
     if (M5.BtnPWR.wasClicked())
