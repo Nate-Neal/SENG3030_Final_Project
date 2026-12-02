@@ -37,6 +37,9 @@ bool shtOK = false;
 bool qmpOK = false;
 bool micOK = false;
 
+//controls sensor data transmision
+bool sendingData = true;
+
 // Timing variables for connection attempts and sensor sampling.
 unsigned long lastWifiAttempt = 0;
 unsigned long lastMqttAttempt = 0;
@@ -45,6 +48,7 @@ unsigned long lastSample = 0;
 // Button press counters.
 unsigned long buttonACount = 0;
 unsigned long buttonBCount = 0;
+
 
 // Sampling and reconnection intervals in milliseconds.
 const unsigned long SAMPLE_MS = 1000;
@@ -612,6 +616,21 @@ void loop()
     // Update device state and button information.
     M5.update();
 
+    // Turn sensor sending ON or OFF.
+    if (M5.BtnPWR.wasClicked())
+    {
+        sendingData = !sendingData;
+
+        if (sendingData)
+        {
+            Serial.println("Sensor sending ON");
+        }
+        else
+        {
+            Serial.println("Sensor sending OFF");
+        }
+    }
+
     // Get the current device uptime in milliseconds.
     unsigned long now = millis();
 
@@ -660,28 +679,46 @@ void loop()
     {
         lastSample = now;
 
-        publishReadings();
+        // Only publish when sending is enabled.
+        if (sendingData)
+        {
+            publishReadings();
+        }
 
-        // Clear the display before updating connection information.
-        M5.Display.fillScreen(TFT_BLACK);
+        // Set the screen background colour.
+        if (sendingData)
+        {
+            M5.Display.fillScreen(TFT_GREEN);
+        }
+        else
+        {
+            M5.Display.fillScreen(TFT_BLUE);
+        }
 
+        // Display text in black.
+        M5.Display.setTextColor(TFT_BLACK);
         M5.Display.setCursor(0, 0);
 
         M5.Display.println("ACQUISITION");
 
-        // Display current Wi-Fi connection status.
         M5.Display.printf(
             "WiFi: %s\n",
             WiFi.status() == WL_CONNECTED ? "OK" : "OFF"
         );
 
-        // Display current MQTT connection status.
         M5.Display.printf(
             "MQTT: %s\n",
             mqtt.connected() ? "OK" : "OFF"
         );
 
-        // Indicate the configured sampling interval.
-        M5.Display.println("Sending 1/sec");
+        if (sendingData)
+        {
+            M5.Display.println("Sending ON");
+        }
+        else
+        {
+            M5.Display.println("Sending OFF");
+        }
     }
+
 }
