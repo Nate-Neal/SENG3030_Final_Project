@@ -99,6 +99,33 @@ bool publishNumber(const char* suffix, float value)
 }
 
 
+bool publishAudioMetadata(size_t byteCount)
+{
+    if (!mqtt.connected())
+    {
+        return false;
+    }
+    String topic = baseTopic + "mic/meta";
+    char message[40];
+    snprintf(
+        message,
+        sizeof(message),
+        "numbytes: %u",
+        (unsigned)byteCount
+    );
+    Serial.print("Audio metadata topic: ");
+    Serial.println(topic);
+    Serial.print("Audio metadata message: ");
+    Serial.println(message);
+    return mqtt.publish(
+        topic.c_str(),
+        message,
+        false
+    );
+}
+
+
+
 // FUNCTION      : publishWhole
 // DESCRIPTION   : Publishes an unsigned integer value to an MQTT topic.
 //                 The value is converted to text before publishing.
@@ -637,7 +664,14 @@ void loop()
         micSamplesReady.exchange(false, std::memory_order_acquire))
     {
         micPending = false;
-
+        if (publishAudioMetadata(sizeof(micSamples)))
+            {
+                Serial.println("Audio metadata published");
+            }
+            else
+            {
+                Serial.println("Audio metadata failed");
+            }
         Serial.printf(
             "Audio: ready (%u samples, %u bytes)\n",
             (unsigned)AUDIO_SAMPLE_COUNT,
