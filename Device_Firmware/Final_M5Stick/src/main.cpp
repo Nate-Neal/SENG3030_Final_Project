@@ -577,7 +577,7 @@ void setup()
 
     mqtt.setSocketTimeout(3);
 
-    mqtt.setBufferSize(512);
+    mqtt.setBufferSize(1024);
 
     // Initialize the sensor sampling timer.
     lastSample = millis();
