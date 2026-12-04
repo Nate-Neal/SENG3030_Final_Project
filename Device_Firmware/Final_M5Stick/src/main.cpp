@@ -269,7 +269,7 @@ void ensureMqtt(unsigned long now)
 // Audio recording settings.
 static constexpr size_t AUDIO_SAMPLE_COUNT = 8000;
 static constexpr uint32_t AUDIO_SAMPLE_RATE = 16000;
-
+static constexpr size_t AUDIO_CHUNK_BYTES = 512;
 // Stores half a second of recorded audio.
 static int16_t micSamples[AUDIO_SAMPLE_COUNT] = {};
 
@@ -677,6 +677,29 @@ void loop()
             (unsigned)AUDIO_SAMPLE_COUNT,
             (unsigned)sizeof(micSamples)
         );
+        size_t totalBytes = sizeof(micSamples);
+        size_t totalChunks =
+            (totalBytes + AUDIO_CHUNK_BYTES - 1) / AUDIO_CHUNK_BYTES;
+        Serial.printf(
+            "Audio: %u chunks needed\n",
+            (unsigned)totalChunks
+        );
+        static uint32_t recordingId = 0;
+        recordingId++;
+        uint8_t header[8] = {0};
+        for (int i = 0; i < 4; i++)
+        {
+            header[i] = (recordingId >> (8 * i)) & 0xFF;
+        }
+        Serial.printf(
+            "Header ID bytes: %u %u %u %u\n",
+            header[0], header[1], header[2], header[3]
+        );
+
+        Serial.printf(
+            "Audio: recording ID = %lu\n",
+              (unsigned long)recordingId);
+
     }
 
     // Turn sensor sending ON or OFF.
