@@ -691,6 +691,14 @@ void loop()
         {
             header[i] = (recordingId >> (8 * i)) & 0xFF;
         }
+        header[4] = 0;
+        header[5] = 0;
+        header[6] = totalChunks & 0xFF;
+        header[7] = (totalChunks >> 8) & 0xFF;
+        Serial.printf(
+            "Chunk header: %u %u %u %u\n",
+            header[4], header[5], header[6], header[7]
+        );
         Serial.printf(
             "Header ID bytes: %u %u %u %u\n",
             header[0], header[1], header[2], header[3]
