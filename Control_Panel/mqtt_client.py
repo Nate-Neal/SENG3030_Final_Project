@@ -10,6 +10,7 @@ class MQTTClient:
         self.on_topic = on_topic
         self.on_status = on_status
         self.connected = False
+        self.started = False
 
         self.client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
@@ -19,8 +20,8 @@ class MQTTClient:
         self.client.on_connect = self.on_connect
         self.client.on_disconnect = self.on_disconnect
         self.client.on_message = self.on_message
+        self.client.on_connect_fail = self.on_connect_fail
 
-    def connect(self):
         settings = self.config["mqtt"]
 
         self.client.username_pw_set(
@@ -28,11 +29,21 @@ class MQTTClient:
             settings["password"]
         )
 
+        # Configure TLS only once.
         if settings["use_tls"]:
             self.client.tls_set(
                 ca_certs=settings["ca_cert"] or None,
                 cert_reqs=ssl.CERT_REQUIRED
             )
+
+        self.client.enable_logger()
+
+    def connect(self):
+
+        if self.started:
+            return
+
+        settings = self.config["mqtt"]
 
         self.client.connect_async(
             settings["broker"],
@@ -41,6 +52,7 @@ class MQTTClient:
         )
 
         self.client.loop_start()
+        self.started = True
 
     def on_connect(self, client, userdata, flags,
                    reason_code, properties):
@@ -56,6 +68,10 @@ class MQTTClient:
         else:
             self.connected = False
             self.on_status(f"Connection failed: {reason_code}")
+
+    def on_connect_fail(self, client, userdata):
+        self.connected = False
+        self.on_status("Connection attempt failed. Retrying...")
 
     def on_disconnect(self, client, userdata,
                       flags, reason_code, properties):
@@ -91,5 +107,9 @@ class MQTTClient:
         return result
 
     def disconnect(self):
-        self.client.disconnect()
-        self.client.loop_stop()
+        if self.started:
+            self.client.disconnect()
+            self.client.loop_stop()
+            self.started = False
+
+        self.connected = False
