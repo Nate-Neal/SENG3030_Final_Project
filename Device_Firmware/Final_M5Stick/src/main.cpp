@@ -1,4 +1,3 @@
-
 // File: main.cpp
 // Project: SENG3030 Assignment 4 (Acquisition Device)
 // Programmer: Toro-Abasi Udo, Nathanael A. Tsyaem
@@ -20,6 +19,7 @@
 #include "mqtt_ca.h"
 #include <time.h>
 #include <cstring>
+#include <vector>
 
 // Define I2C pins for the external environmental sensors.
 #define EXT_SDA 32
@@ -61,6 +61,347 @@ const String baseTopic = String("SENG3030/")
 + "/"
 + MQTT_USERNAME
 + "/";
+
+// Configurable control panel identity.
+#ifndef MQTT_CONTROLLER_USERNAME
+#define MQTT_CONTROLLER_USERNAME "tudo1418"
+#endif
+
+// Maximum number of active subscription filters.
+const size_t MAX_SUBSCRIPTIONS = 24;
+
+// Stores dynamically requested MQTT subscriptions.
+std::vector<String> activeSubscriptions;
+
+// Stores the currently displayed MQTT topic and value.
+String displayedTopic = "";
+String displayedValue = "";
+
+// Controls whether the display is locked to a topic.
+bool displayLocked = false;
+bool displayDirty = true;
+
+// FUNCTION      : commandTopic
+// DESCRIPTION   : Constructs the MQTT command topic for
+//                 the current device.
+// PARAMETERS    : const char* action - subscribe or unsubscribe.
+// RETURNS       : String - Complete MQTT command topic.
+
+String commandTopic(const char* action)
+{
+    String topic = String("SENG3030/")
+        + MQTT_CLASS_DAY
+        + "/"
+        + MQTT_CONTROLLER_USERNAME
+        + "/"
+        + MQTT_USERNAME
+        + "/"
+        + action;
+
+    return topic;
+}
+
+// FUNCTION      : validTopicFilter
+// DESCRIPTION   : Validates MQTT subscription filters.
+// PARAMETERS    : const String& topic - Requested filter.
+// RETURNS       : bool
+
+bool validTopicFilter(const String& topic)
+{
+    if (!topic.startsWith("SENG3030/") ||
+        topic.length() > 240 ||
+        topic.endsWith("/subscribe") ||
+        topic.endsWith("/unsubscribe"))
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < topic.length(); i++)
+    {
+        char ch = topic[i];
+
+        if (ch < 32 || ch == 127)
+        {
+            return false;
+        }
+
+        if (ch == '#' &&
+            ((i > 0 && topic[i - 1] != '/') ||
+             i + 1 != topic.length()))
+        {
+            return false;
+        }
+
+        if (ch == '+' &&
+            ((i > 0 && topic[i - 1] != '/') ||
+             (i + 1 < topic.length() &&
+              topic[i + 1] != '/')))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+// FUNCTION      : subscribeToTopic
+// DESCRIPTION   : Subscribes to a requested MQTT topic.
+// PARAMETERS    : const String& topic - Requested filter.
+// RETURNS       : void
+
+void subscribeToTopic(const String& topic)
+{
+    for (const String& existing : activeSubscriptions)
+    {
+        if (existing == topic)
+        {
+            return;
+        }
+    }
+
+    if (activeSubscriptions.size() >= MAX_SUBSCRIPTIONS)
+    {
+        Serial.println("Subscription limit reached");
+        return;
+    }
+
+    if (mqtt.subscribe(topic.c_str()))
+    {
+        activeSubscriptions.push_back(topic);
+
+        Serial.print("Subscription requested: ");
+        Serial.println(topic);
+    }
+    else
+    {
+        Serial.println("Subscription failed");
+    }
+}
+
+
+// FUNCTION      : unsubscribeFromTopic
+// DESCRIPTION   : Removes an active MQTT subscription.
+// PARAMETERS    : const String& topic - Requested filter.
+// RETURNS       : void
+
+void unsubscribeFromTopic(const String& topic)
+{
+    for (std::vector<String>::iterator it =
+         activeSubscriptions.begin();
+         it != activeSubscriptions.end(); ++it)
+    {
+        if (*it == topic)
+        {
+            if (mqtt.unsubscribe(topic.c_str()))
+            {
+                activeSubscriptions.erase(it);
+
+                displayLocked = false;
+                displayedTopic = "";
+                displayedValue = "";
+                displayDirty = true;
+
+                Serial.print("Unsubscribe requested: ");
+                Serial.println(topic);
+            }
+
+            return;
+        }
+    }
+}
+
+
+// FUNCTION      : restoreSubscriptions
+// DESCRIPTION   : Restores MQTT subscriptions after
+//                 connecting or reconnecting.
+// PARAMETERS    : None
+// RETURNS       : void
+
+void restoreSubscriptions()
+{
+    mqtt.subscribe(commandTopic("subscribe").c_str());
+    mqtt.subscribe(commandTopic("unsubscribe").c_str());
+
+    for (const String& topic : activeSubscriptions)
+    {
+        mqtt.subscribe(topic.c_str());
+    }
+
+    Serial.println("Subscription requests restored");
+}
+
+
+// FUNCTION      : onMqttMessage
+// DESCRIPTION   : Processes incoming MQTT commands
+//                 and sensor readings.
+// PARAMETERS    : topic, payload, length
+// RETURNS       : void
+
+void onMqttMessage(char* topic, byte* payload,
+                   unsigned int length)
+{
+    String receivedTopic = String(topic);
+
+    // Binary audio will be handled separately.
+    if (receivedTopic.endsWith("/mic/bytes"))
+    {
+        return;
+    }
+
+    bool isCommand =
+        receivedTopic == commandTopic("subscribe") ||
+        receivedTopic == commandTopic("unsubscribe");
+
+    if (isCommand && (length == 0 || length > 240))
+    {
+        return;
+    }
+
+    String message = "";
+    unsigned int limit = isCommand ? length : min(length, 96U);
+
+    for (unsigned int i = 0; i < limit; i++)
+    {
+        if (isCommand && (payload[i] < 32 || payload[i] == 127))
+        {
+            return;
+        }
+
+        message += (char)payload[i];
+    }
+
+    if (isCommand)
+    {
+        if (!validTopicFilter(message))
+        {
+            Serial.println("Invalid topic filter");
+            return;
+        }
+
+        if (receivedTopic == commandTopic("subscribe"))
+        {
+            subscribeToTopic(message);
+        }
+        else
+        {
+            unsubscribeFromTopic(message);
+        }
+
+        return;
+    }
+
+    if (receivedTopic.endsWith("/subscribe") ||
+        receivedTopic.endsWith("/unsubscribe"))
+    {
+        return;
+    }
+
+    // Lock the screen to the first received topic.
+    if (!displayLocked || displayedTopic == receivedTopic)
+    {
+        displayedTopic = receivedTopic;
+        displayedValue = message;
+
+        displayLocked = true;
+        displayDirty = true;
+
+        Serial.println(displayedTopic);
+        Serial.println(displayedValue);
+    }
+}
+
+
+// FUNCTION      : renderDisplay
+// DESCRIPTION   : Displays transmission status and the
+//                 currently selected MQTT measurement.
+// PARAMETERS    : None
+// RETURNS       : void
+
+void renderDisplay()
+{
+    static bool previousSending = !sendingData;
+    static bool previousConnected = false;
+
+    bool connected = mqtt.connected();
+
+    if (!displayDirty &&
+        previousSending == sendingData &&
+        previousConnected == connected)
+    {
+        return;
+    }
+
+    previousSending = sendingData;
+    previousConnected = connected;
+    displayDirty = false;
+
+    // Set background according to transmission status.
+    M5.Display.fillScreen(
+        sendingData ? TFT_GREEN : TFT_BLUE
+    );
+
+    M5.Display.setTextColor(
+        sendingData ? TFT_BLACK : TFT_WHITE
+    );
+
+    M5.Display.setTextWrap(false);
+
+    // Display transmission and connection status.
+    M5.Display.setTextSize(1);
+    M5.Display.setCursor(4, 4);
+
+    M5.Display.printf(
+        "SEND: %s | MQTT: %s",
+        sendingData ? "ON" : "OFF",
+        connected ? "OK" : "OFF"
+    );
+
+    if (!displayLocked)
+    {
+        M5.Display.setCursor(4, 28);
+        M5.Display.println("Waiting for data...");
+
+        M5.Display.setCursor(4, 44);
+        M5.Display.println("Select topic on PC");
+
+        return;
+    }
+
+    // Extract the sender and measurement from the topic.
+    int first = displayedTopic.indexOf('/');
+    int second = displayedTopic.indexOf('/', first + 1);
+    int third = displayedTopic.indexOf('/', second + 1);
+
+    String sender = third < 0
+        ? displayedTopic
+        : displayedTopic.substring(second + 1, third);
+    String measurement = third < 0
+        ? ""
+        : displayedTopic.substring(third + 1);
+
+    M5.Display.setCursor(4, 18);
+    M5.Display.println(sender);
+
+    M5.Display.setCursor(4, 30);
+    M5.Display.println(measurement);
+
+    // Display the measurement using a larger font.
+    M5.Display.setTextSize(2);
+
+    if (M5.Display.textWidth(displayedValue.c_str()) >
+        M5.Display.width() - 8)
+    {
+        M5.Display.setTextSize(1);
+    }
+
+    M5.Display.setCursor(4, 44);
+    M5.Display.println(displayedValue);
+
+    M5.Display.setTextSize(1);
+    M5.Display.setCursor(4, M5.Display.height() - 10);
+    M5.Display.println("Shake for next message");
+}
 
 
 // FUNCTION      : publishNumber
@@ -246,6 +587,7 @@ void ensureMqtt(unsigned long now)
     ))
     {
         Serial.println("MQTT CONNECTED");
+        restoreSubscriptions();
 
         // Create a topic indicating that the device is online.
         String helloTopic = baseTopic + "hello";
@@ -606,6 +948,7 @@ void setup()
     mqtt.setSocketTimeout(3);
 
     mqtt.setBufferSize(1024);
+    mqtt.setCallback(onMqttMessage);
 
     // Initialize the sensor sampling timer.
     lastSample = millis();
@@ -637,6 +980,10 @@ void loop()
 
     if (M5.BtnA.wasClicked())
     {
+        // Count the same click that triggers audio recording.
+        ++buttonACount;
+        Serial.printf("Button A count: %lu\n", buttonACount);
+
         if (!micOK)
         {
             Serial.println("Audio: microphone unavailable");
@@ -792,12 +1139,6 @@ void loop()
         );
     }
 
-    // Increment the Button A counter when pressed.
-    if (M5.BtnA.wasPressed())
-    {
-        ++buttonACount;
-    }
-
     // Increment the Button B counter when pressed.
     if (M5.BtnB.wasPressed())
     {
@@ -821,46 +1162,12 @@ void loop()
     {
         lastSample = now;
 
-        // Only publish when sending is enabled.
         if (sendingData)
         {
             publishReadings();
         }
-
-        // Set the screen background colour.
-        if (sendingData)
-        {
-            M5.Display.fillScreen(TFT_GREEN);
-        }
-        else
-        {
-            M5.Display.fillScreen(TFT_BLUE);
-        }
-
-        // Display text in black.
-        M5.Display.setTextColor(TFT_BLACK);
-        M5.Display.setCursor(0, 0);
-
-        M5.Display.println("ACQUISITION");
-
-        M5.Display.printf(
-            "WiFi: %s\n",
-            WiFi.status() == WL_CONNECTED ? "OK" : "OFF"
-        );
-
-        M5.Display.printf(
-            "MQTT: %s\n",
-            mqtt.connected() ? "OK" : "OFF"
-        );
-
-        if (sendingData)
-        {
-            M5.Display.println("Sending ON");
-        }
-        else
-        {
-            M5.Display.println("Sending OFF");
-        }
     }
 
+    // Update the device GUI.
+    renderDisplay();
 }
