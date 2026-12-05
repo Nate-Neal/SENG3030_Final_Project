@@ -19,6 +19,7 @@
 #include "config.h"
 #include "mqtt_ca.h"
 #include <time.h>
+#include <cstring>
 
 // Define I2C pins for the external environmental sensors.
 #define EXT_SDA 32
@@ -708,6 +709,37 @@ void loop()
             "Audio: recording ID = %lu\n",
               (unsigned long)recordingId);
 
+        uint8_t packet[8 + AUDIO_CHUNK_BYTES];
+
+        memcpy(packet, header, 8);
+        memcpy(
+            packet + 8,
+            reinterpret_cast<const uint8_t*>(micSamples),
+            AUDIO_CHUNK_BYTES
+        );      
+        Serial.printf(
+            "Audio packet prepared: %u bytes\n",
+            (unsigned)sizeof(packet)
+        );
+        String audioTopic = baseTopic + "mic/bytes";
+        bool published = false;
+        if (sendingData && mqtt.connected())
+        { 
+            published = mqtt.publish(
+                audioTopic.c_str(),
+                packet,
+                sizeof(packet),
+                false
+            );
+        }
+        if (published)
+        {
+            Serial.println("Audio: first chunk published");
+        }
+        else
+        {
+            Serial.println("Audio: irst chunk not published");
+        }
     }
 
     // Turn sensor sending ON or OFF.
