@@ -13,8 +13,7 @@ class ControlPanel:
         self.root = root
         self.root.title("SENG3030 - IoT Control Panel")
         self.root.geometry("900x600")
-        self.root.minsize(750, 500)
-
+        self.root.minsize(800, 650)
         self.config = self.load_config()
         self.topics = set()
         self.events = queue.Queue()
@@ -119,8 +118,10 @@ class ControlPanel:
         self.topic_list = tk.Listbox(
             topics_frame,
             font=("Consolas", 11),
+            height=6,
             exportselection=False
         )
+
         self.topic_list.pack(
             side="left",
             fill="both",
