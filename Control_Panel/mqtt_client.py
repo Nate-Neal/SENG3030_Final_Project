@@ -94,8 +94,12 @@ class MQTTClient:
             raise ConnectionError("MQTT is not connected.")
 
         controller = self.config["controller"]["username"]
+        prefix = self.config["controller"]["command_prefix"].strip("/")
 
         command_topic = f"{controller}/{device}/{action}"
+
+        if prefix:
+            command_topic = f"{prefix}/{command_topic}"
 
         result = self.client.publish(
             command_topic,
