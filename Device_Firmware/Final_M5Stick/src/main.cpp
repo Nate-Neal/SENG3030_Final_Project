@@ -685,6 +685,34 @@ void loop()
             "Audio: %u chunks needed\n",
             (unsigned)totalChunks
         );
+
+        for (size_t i = 0; i < totalChunks; i++)
+        {
+            size_t startByte = i * AUDIO_CHUNK_BYTES;
+            size_t chunkBytes = totalBytes - startByte;
+
+            if (chunkBytes > AUDIO_CHUNK_BYTES)
+            {
+                chunkBytes = AUDIO_CHUNK_BYTES;
+            }
+            // stores the chunk number using two bytes.
+            uint8_t chunkLow = i & 0xFF;
+            uint8_t chunkHigh = (i >> 8) & 0xFF;
+
+            Serial.printf(
+                "Chunk %u number bytes: %u %u\n",
+                (unsigned)i,
+                chunkLow,
+                chunkHigh
+            );
+
+            Serial.printf(
+                "Chunk %u: starts at %u, contains %u bytes\n",
+                (unsigned)i,
+                (unsigned)startByte,
+                (unsigned)chunkBytes
+            );
+        }
         static uint32_t recordingId = 0;
         recordingId++;
         uint8_t header[8] = {0};
