@@ -19,6 +19,7 @@
 #include "config.h"
 #include "mqtt_ca.h"
 #include <time.h>
+#include <cstring>
 
 // Define I2C pins for the external environmental sensors.
 #define EXT_SDA 32
@@ -37,6 +38,9 @@ bool shtOK = false;
 bool qmpOK = false;
 bool micOK = false;
 
+//controls sensor data transmision
+bool sendingData = true;
+
 // Timing variables for connection attempts and sensor sampling.
 unsigned long lastWifiAttempt = 0;
 unsigned long lastMqttAttempt = 0;
@@ -45,6 +49,7 @@ unsigned long lastSample = 0;
 // Button press counters.
 unsigned long buttonACount = 0;
 unsigned long buttonBCount = 0;
+
 
 // Sampling and reconnection intervals in milliseconds.
 const unsigned long SAMPLE_MS = 1000;
@@ -93,6 +98,33 @@ bool publishNumber(const char* suffix, float value)
         true
     );
 }
+
+
+bool publishAudioMetadata(size_t byteCount)
+{
+    if (!mqtt.connected())
+    {
+        return false;
+    }
+    String topic = baseTopic + "mic/meta";
+    char message[40];
+    snprintf(
+        message,
+        sizeof(message),
+        "numbytes: %u",
+        (unsigned)byteCount
+    );
+    Serial.print("Audio metadata topic: ");
+    Serial.println(topic);
+    Serial.print("Audio metadata message: ");
+    Serial.println(message);
+    return mqtt.publish(
+        topic.c_str(),
+        message,
+        false
+    );
+}
+
 
 
 // FUNCTION      : publishWhole
@@ -235,9 +267,12 @@ void ensureMqtt(unsigned long now)
 }
 
 
-// Microphone sample buffer.
-// A permanent buffer is required because recording is asynchronous.
-static int16_t micSamples[240] = {};
+// Audio recording settings.
+static constexpr size_t AUDIO_SAMPLE_COUNT = 8000;
+static constexpr uint32_t AUDIO_SAMPLE_RATE = 16000;
+static constexpr size_t AUDIO_CHUNK_BYTES = 512;
+// Stores half a second of recorded audio.
+static int16_t micSamples[AUDIO_SAMPLE_COUNT] = {};
 
 // Atomic flag used to communicate recording completion.
 static std::atomic<bool> micSamplesReady{ false };
@@ -260,7 +295,7 @@ static float latestMicPeak = -1;
 void onMicBufferFinished(void*, void* data, size_t count)
 {
     // Verify the buffer address and expected sample count.
-    if (data == micSamples && count == 240)
+    if (data == micSamples && count == AUDIO_SAMPLE_COUNT)
     {
         micSamplesReady.store(
             true,
@@ -342,9 +377,6 @@ void publishReadings()
 
     // Update the internal motion sensor.
     bool haveImu = M5.Imu.update();
-
-    // Retrieve the latest microphone peak amplitude.
-    float micPeak = readMicPeak();
 
     // Track successful and attempted MQTT publications.
     unsigned int sent = 0;
@@ -464,16 +496,6 @@ void publishReadings()
     );
     ++attempted;
 
-    // Publish microphone peak amplitude when available.
-    if (micPeak >= 0)
-    {
-        sent += publishNumber(
-            "microphone/peak",
-            micPeak
-        );
-        ++attempted;
-    }
-
     // Publish device uptime in milliseconds.
     sent += publishWhole(
         "uptime_ms",
@@ -482,14 +504,15 @@ void publishReadings()
     ++attempted;
 
     // Report the number of accepted MQTT publications.
+    
     Serial.printf(
-        "Report: MQTT %u/%u topics; SHT %s; QMP %s; MIC %s\n",
+        "Report: MQTT %u/%u topics; SHT %s; QMP %s\n",
         sent,
         attempted,
         haveSht ? "OK" : "WAIT",
-        haveQmp ? "OK" : "WAIT",
-        micPeak >= 0 ? "OK" : "WAIT"
+        haveQmp ? "OK" : "WAIT"
     );
+
 }
 
 
@@ -582,7 +605,7 @@ void setup()
 
     mqtt.setSocketTimeout(3);
 
-    mqtt.setBufferSize(512);
+    mqtt.setBufferSize(1024);
 
     // Initialize the sensor sampling timer.
     lastSample = millis();
@@ -611,6 +634,144 @@ void loop()
 {
     // Update device state and button information.
     M5.update();
+
+    if (M5.BtnA.wasClicked())
+    {
+        if (!micOK)
+        {
+            Serial.println("Audio: microphone unavailable");
+        }
+        else if (!micPending)
+        {
+            micSamplesReady.store(false, std::memory_order_release);
+
+            if (M5.Mic.record(
+                    micSamples,
+                    AUDIO_SAMPLE_COUNT,
+                    AUDIO_SAMPLE_RATE))
+            {
+                micPending = true;
+                Serial.println("Audio: recording started");
+            }
+            else
+            {
+                Serial.println("Audio: recording failed");
+            }
+        }
+    }
+
+    // Check whether recording has finished.
+    if (micPending &&
+        micSamplesReady.exchange(false, std::memory_order_acquire))
+    {
+        micPending = false;
+        if (sendingData)
+        {
+            if (publishAudioMetadata(sizeof(micSamples)))
+            {
+                Serial.println("Audio metadata published");
+            }
+            else
+            {
+                Serial.println("Audio metadata failed");
+            }
+        }
+        else
+        {
+            Serial.println("Audio metadata skipped (sending OFF)");
+        }
+        Serial.printf(
+            "Audio: ready (%u samples, %u bytes)\n",
+            (unsigned)AUDIO_SAMPLE_COUNT,
+            (unsigned)sizeof(micSamples)
+        );
+        size_t totalBytes = sizeof(micSamples);
+        size_t totalChunks =
+            (totalBytes + AUDIO_CHUNK_BYTES - 1) / AUDIO_CHUNK_BYTES;
+        Serial.printf(
+            "Audio: %u chunks needed\n",
+            (unsigned)totalChunks
+        );
+
+        static uint32_t recordingId = 0;
+        recordingId++;
+        String audioTopic = baseTopic + "mic/bytes";
+        unsigned int sentChunks = 0;
+        for (size_t i = 0; i < totalChunks; i++)
+        {
+            size_t startByte = i * AUDIO_CHUNK_BYTES;
+            size_t chunkBytes = totalBytes - startByte;
+
+            if (chunkBytes > AUDIO_CHUNK_BYTES)
+            {
+                chunkBytes = AUDIO_CHUNK_BYTES;
+            }
+            uint8_t packet[8 + AUDIO_CHUNK_BYTES] = {0};
+
+            for (int b = 0; b < 4; b++)
+            {
+                packet[b] = (recordingId >> (8 * b)) & 0xFF;
+            }
+            packet[4] = i & 0xFF;
+            packet[5] = (i >> 8) & 0xFF;
+            packet[6] = totalChunks & 0xFF;
+            packet[7] = (totalChunks >> 8) & 0xFF;
+
+            memcpy(
+                packet + 8,
+                reinterpret_cast<const uint8_t*>(micSamples) + startByte,
+                chunkBytes
+            );
+
+            unsigned int packetSize = 8 + chunkBytes;
+            if (!sendingData || !mqtt.connected())
+            {
+                Serial.println("Audio: sending is OFF or MQTT disconnected");
+                break;
+            }
+            bool published = mqtt.publish(
+                audioTopic.c_str(),
+                packet,
+                packetSize,
+                false
+            );
+            if (!published)
+            {
+                Serial.printf("Audio: chunk %u failed\n", (unsigned)i);
+                break;
+            }
+            sentChunks++;
+
+            Serial.printf(
+                "Audio: sent chunk %u/%u (%u bytes)\n",
+                (unsigned)(i + 1),
+                (unsigned)totalChunks,
+                packetSize
+            );
+
+            mqtt.loop();
+        }
+        Serial.printf(
+            "Audio: published %u/%u chunks\n",
+            sentChunks,
+            (unsigned)totalChunks
+        );        
+    }
+
+    // Turn sensor sending ON or OFF.
+    if (M5.BtnPWR.wasClicked())
+    {
+        sendingData = !sendingData;
+
+        if (sendingData)
+        {
+            Serial.println("Sensor sending ON");
+        }
+        else
+        {
+            Serial.println("Sensor sending OFF");
+        }
+    }
 
     // Get the current device uptime in milliseconds.
     unsigned long now = millis();
@@ -660,28 +821,46 @@ void loop()
     {
         lastSample = now;
 
-        publishReadings();
+        // Only publish when sending is enabled.
+        if (sendingData)
+        {
+            publishReadings();
+        }
 
-        // Clear the display before updating connection information.
-        M5.Display.fillScreen(TFT_BLACK);
+        // Set the screen background colour.
+        if (sendingData)
+        {
+            M5.Display.fillScreen(TFT_GREEN);
+        }
+        else
+        {
+            M5.Display.fillScreen(TFT_BLUE);
+        }
 
+        // Display text in black.
+        M5.Display.setTextColor(TFT_BLACK);
         M5.Display.setCursor(0, 0);
 
         M5.Display.println("ACQUISITION");
 
-        // Display current Wi-Fi connection status.
         M5.Display.printf(
             "WiFi: %s\n",
             WiFi.status() == WL_CONNECTED ? "OK" : "OFF"
         );
 
-        // Display current MQTT connection status.
         M5.Display.printf(
             "MQTT: %s\n",
             mqtt.connected() ? "OK" : "OFF"
         );
 
-        // Indicate the configured sampling interval.
-        M5.Display.println("Sending 1/sec");
+        if (sendingData)
+        {
+            M5.Display.println("Sending ON");
+        }
+        else
+        {
+            M5.Display.println("Sending OFF");
+        }
     }
+
 }
