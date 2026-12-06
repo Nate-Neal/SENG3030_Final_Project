@@ -686,6 +686,10 @@ void loop()
             (unsigned)totalChunks
         );
 
+        static uint32_t recordingId = 0;
+        recordingId++;
+        String audioTopic = baseTopic + "mic/bytes";
+        unsigned int sentChunks = 0;
         for (size_t i = 0; i < totalChunks; i++)
         {
             size_t startByte = i * AUDIO_CHUNK_BYTES;
@@ -695,79 +699,56 @@ void loop()
             {
                 chunkBytes = AUDIO_CHUNK_BYTES;
             }
-            // stores the chunk number using two bytes.
-            uint8_t chunkLow = i & 0xFF;
-            uint8_t chunkHigh = (i >> 8) & 0xFF;
+            uint8_t packet[8 + AUDIO_CHUNK_BYTES] = {0};
 
-            Serial.printf(
-                "Chunk %u number bytes: %u %u\n",
-                (unsigned)i,
-                chunkLow,
-                chunkHigh
+            for (int b = 0; b < 4; b++)
+            {
+                packet[b] = (recordingId >> (8 * b)) & 0xFF;
+            }
+            packet[4] = i & 0xFF;
+            packet[5] = (i >> 8) & 0xFF;
+            packet[6] = totalChunks & 0xFF;
+            packet[7] = (totalChunks >> 8) & 0xFF;
+
+            memcpy(
+                packet + 8,
+                reinterpret_cast<const uint8_t*>(micSamples) + startByte,
+                chunkBytes
             );
 
-            Serial.printf(
-                "Chunk %u: starts at %u, contains %u bytes\n",
-                (unsigned)i,
-                (unsigned)startByte,
-                (unsigned)chunkBytes
-            );
-        }
-        static uint32_t recordingId = 0;
-        recordingId++;
-        uint8_t header[8] = {0};
-        for (int i = 0; i < 4; i++)
-        {
-            header[i] = (recordingId >> (8 * i)) & 0xFF;
-        }
-        header[4] = 0;
-        header[5] = 0;
-        header[6] = totalChunks & 0xFF;
-        header[7] = (totalChunks >> 8) & 0xFF;
-        Serial.printf(
-            "Chunk header: %u %u %u %u\n",
-            header[4], header[5], header[6], header[7]
-        );
-        Serial.printf(
-            "Header ID bytes: %u %u %u %u\n",
-            header[0], header[1], header[2], header[3]
-        );
-
-        Serial.printf(
-            "Audio: recording ID = %lu\n",
-              (unsigned long)recordingId);
-
-        uint8_t packet[8 + AUDIO_CHUNK_BYTES];
-
-        memcpy(packet, header, 8);
-        memcpy(
-            packet + 8,
-            reinterpret_cast<const uint8_t*>(micSamples),
-            AUDIO_CHUNK_BYTES
-        );      
-        Serial.printf(
-            "Audio packet prepared: %u bytes\n",
-            (unsigned)sizeof(packet)
-        );
-        String audioTopic = baseTopic + "mic/bytes";
-        bool published = false;
-        if (sendingData && mqtt.connected())
-        { 
-            published = mqtt.publish(
+            unsigned int packetSize = 8 + chunkBytes;
+            if (!sendingData || !mqtt.connected())
+            {
+                Serial.println("Audio: sending is OFF or MQTT disconnected");
+                break;
+            }
+            bool published = mqtt.publish(
                 audioTopic.c_str(),
                 packet,
-                sizeof(packet),
+                packetSize,
                 false
             );
+            if (!published)
+            {
+                Serial.printf("Audio: chunk %u failed\n", (unsigned)i);
+                break;
+            }
+            sentChunks++;
+
+            Serial.printf(
+                "Audio: sent chunk %u/%u (%u bytes)\n",
+                (unsigned)(i + 1),
+                (unsigned)totalChunks,
+                packetSize
+            );
+
+            mqtt.loop();
         }
-        if (published)
-        {
-            Serial.println("Audio: first chunk published");
-        }
-        else
-        {
-            Serial.println("Audio: irst chunk not published");
-        }
+        Serial.printf(
+            "Audio: published %u/%u chunks\n",
+            sentChunks,
+            (unsigned)totalChunks
+        );        
     }
 
     // Turn sensor sending ON or OFF.
