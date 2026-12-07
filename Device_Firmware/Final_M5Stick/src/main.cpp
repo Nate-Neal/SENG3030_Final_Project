@@ -665,7 +665,9 @@ void loop()
         micSamplesReady.exchange(false, std::memory_order_acquire))
     {
         micPending = false;
-        if (publishAudioMetadata(sizeof(micSamples)))
+        if (sendingData)
+        {
+            if (publishAudioMetadata(sizeof(micSamples)))
             {
                 Serial.println("Audio metadata published");
             }
@@ -673,6 +675,11 @@ void loop()
             {
                 Serial.println("Audio metadata failed");
             }
+        }
+        else
+        {
+            Serial.println("Audio metadata skipped (sending OFF)");
+        }
         Serial.printf(
             "Audio: ready (%u samples, %u bytes)\n",
             (unsigned)AUDIO_SAMPLE_COUNT,
