@@ -20,6 +20,7 @@
 #include <time.h>
 #include <cstring>
 #include <vector>
+#include <cmath>
 
 // Define I2C pins for the external environmental sensors.
 #define EXT_SDA 32
@@ -622,10 +623,6 @@ static std::atomic<bool> micSamplesReady{ false };
 // Indicates whether a microphone recording is in progress.
 static bool micPending = false;
 
-// Stores the most recently calculated microphone peak amplitude.
-static float latestMicPeak = -1;
-
-
 // FUNCTION      : onMicBufferFinished
 // DESCRIPTION   : Callback executed when the microphone recording
 //                 buffer has been released. It marks the samples as
@@ -647,59 +644,186 @@ void onMicBufferFinished(void*, void* data, size_t count)
 }
 
 
-// FUNCTION      : readMicPeak
-// DESCRIPTION   : Processes completed microphone samples to determine
-//                 the highest absolute amplitude. It also schedules
-//                 another recording without using delay().
-// PARAMETERS    : None
-// RETURNS       : float - Latest peak amplitude, or -1 if unavailable.
-float readMicPeak()
+// Shake detection and speaker notification settings.
+static constexpr unsigned long IMU_INTERVAL_MS = 40;
+static constexpr unsigned long SHAKE_COOLDOWN_MS = 800;
+static constexpr float SHAKE_THRESHOLD_G = 0.65f;
+static constexpr float SHAKE_REARM_G = 0.20f;
+static constexpr float BEEP_FREQUENCY_HZ = 1800.0f;
+static constexpr unsigned long BEEP_DURATION_MS = 100;
+static constexpr unsigned long BEEP_DRAIN_MS = 60;
+static constexpr uint8_t SPEAKER_VOLUME = 80;
+
+// Enable in config.h only if a compatible external SPK HAT is attached.
+#ifndef MQTT_USE_SPEAKER_HAT
+#define MQTT_USE_SPEAKER_HAT 0
+#endif
+
+static bool imuHasSample = false;
+static bool beepPending = false;
+static bool speakerActive = false;
+static bool resumeMic = false;
+static bool speakerWarned = false;
+static unsigned long beepStarted = 0;
+static bool recordingRequested = false;
+
+// FUNCTION      : startSpeaker
+// DESCRIPTION   : Starts the speaker without interrupting a recording.
+// RETURNS       : bool - True if speaker initialization succeeded.
+bool startSpeaker()
 {
-    // Return an invalid reading if the microphone is unavailable.
-    if (!micOK)
+    if (micPending || speakerActive)
     {
-        return -1;
+        return false;
     }
 
-    // Process samples only after recording has completed.
-    if (micSamplesReady.exchange(
-        false,
-        std::memory_order_acquire
-    ))
+    if (!M5.Speaker.isEnabled())
     {
-        micPending = false;
-
-        int32_t peak = 0;
-
-        // Examine every recorded microphone sample.
-        for (size_t i = 0; i < 240; ++i)
+        if (!speakerWarned)
         {
-            int32_t sample = micSamples[i];
+            Serial.println("Speaker unavailable: check model or SPK HAT.");
+            speakerWarned = true;
+        }
+        return false;
+    }
 
-            // Convert negative amplitudes to positive magnitudes.
-            if (sample < 0)
-            {
-                sample = -sample;
-            }
+    resumeMic = micOK;
+    if (resumeMic)
+    {
+        M5.Mic.end();
+        micOK = false;
+    }
 
-            // Keep track of the highest amplitude.
-            if (sample > peak)
-            {
-                peak = sample;
-            }
+    if (!M5.Speaker.begin())
+    {
+        Serial.println("Speaker initialization failed");
+        if (resumeMic)
+        {
+            micOK = M5.Mic.begin();
+        }
+        resumeMic = false;
+        return false;
+    }
+
+    M5.Speaker.setVolume(SPEAKER_VOLUME);
+    speakerActive = true;
+    return true;
+}
+
+
+// FUNCTION      : finishSpeaker
+// DESCRIPTION   : Stops the speaker and restores microphone access.
+// RETURNS       : void
+void finishSpeaker()
+{
+    M5.Speaker.end();
+    speakerActive = false;
+
+    if (resumeMic)
+    {
+        micOK = M5.Mic.begin();
+        if (!micOK)
+        {
+            Serial.println("Microphone restart failed");
+        }
+    }
+
+    resumeMic = false;
+}
+
+
+// FUNCTION      : serviceSpeaker
+// DESCRIPTION   : Plays a short notification without blocking the loop.
+//                 Waits for the current recording to finish first.
+// RETURNS       : void
+void serviceSpeaker()
+{
+    if (speakerActive)
+    {
+        if (M5.Speaker.isPlaying() ||
+            millis() - beepStarted < BEEP_DURATION_MS + BEEP_DRAIN_MS)
+        {
+            return;
         }
 
-        latestMicPeak = float(peak);
+        finishSpeaker();
     }
 
-    // Start another recording when no recording is pending.
-    if (!micPending &&
-        M5.Mic.record(micSamples, 240, 16000))
+    if (!beepPending || micPending)
     {
-        micPending = true;
+        return;
     }
 
-    return latestMicPeak;
+    beepPending = false;
+    if (startSpeaker())
+    {
+        if (M5.Speaker.tone(BEEP_FREQUENCY_HZ, BEEP_DURATION_MS))
+        {
+            beepStarted = millis();
+            Serial.println("Shake: notification beep queued");
+        }
+        else
+        {
+            Serial.println("Shake: beep failed");
+            finishSpeaker();
+        }
+    }
+}
+
+
+// FUNCTION      : pollShake
+// DESCRIPTION   : Uses acceleration magnitude to detect a shake.
+//                 A cooldown and rearm threshold prevent repeated beeps.
+// PARAMETERS    : unsigned long now - Current uptime in milliseconds.
+// RETURNS       : void
+void pollShake(unsigned long now)
+{
+    static unsigned long lastPoll = 0;
+    static unsigned long lastShake = 0;
+    static bool armed = true;
+
+    if (now - lastPoll < IMU_INTERVAL_MS)
+    {
+        return;
+    }
+
+    lastPoll = now;
+
+    if (!M5.Imu.update())
+    {
+        return;
+    }
+
+    imuHasSample = true;
+    auto imu = M5.Imu.getImuData();
+
+    float magnitude = sqrtf(
+        imu.accel.x * imu.accel.x +
+        imu.accel.y * imu.accel.y +
+        imu.accel.z * imu.accel.z
+    );
+
+    float disturbance = fabsf(magnitude - 1.0f);
+
+    if (disturbance < SHAKE_REARM_G)
+    {
+        armed = true;
+    }
+
+    if (armed && disturbance > SHAKE_THRESHOLD_G &&
+        (lastShake == 0 || now - lastShake >= SHAKE_COOLDOWN_MS))
+    {
+        armed = false;
+        lastShake = now;
+
+        displayLocked = false;
+        displayedTopic = "";
+        displayedValue = "";
+        displayDirty = true;
+        beepPending = true;
+
+        Serial.println("Shake: display unlocked for next incoming message");
+    }
 }
 
 
@@ -718,7 +842,7 @@ void publishReadings()
     bool haveQmp = qmpOK && qmp.update();
 
     // Update the internal motion sensor.
-    bool haveImu = M5.Imu.update();
+    bool haveImu = imuHasSample;
 
     // Track successful and attempted MQTT publications.
     unsigned int sent = 0;
@@ -869,6 +993,11 @@ void setup()
     // Obtain the default device configuration.
     auto cfg = M5.config();
 
+    if (MQTT_USE_SPEAKER_HAT)
+    {
+        cfg.external_speaker.hat_spk = true;
+    }
+
     // Initialize the M5 device.
     M5.begin(cfg);
 
@@ -983,12 +1112,18 @@ void loop()
         // Count the same click that triggers audio recording.
         ++buttonACount;
         Serial.printf("Button A count: %lu\n", buttonACount);
+        recordingRequested = true;
+    }
+
+    if (recordingRequested && !speakerActive && !micPending)
+    {
+        recordingRequested = false;
 
         if (!micOK)
         {
             Serial.println("Audio: microphone unavailable");
         }
-        else if (!micPending)
+        else
         {
             micSamplesReady.store(false, std::memory_order_release);
 
@@ -1123,6 +1258,10 @@ void loop()
     // Get the current device uptime in milliseconds.
     unsigned long now = millis();
 
+    // Detect shakes independently of sensor transmission.
+    pollShake(now);
+    serviceSpeaker();
+
     // Store the time of the previous debug message.
     static unsigned long lastDebug = 0;
 
@@ -1168,6 +1307,7 @@ void loop()
         }
     }
 
-    // Update the device GUI.
+    // Continue servicing the speaker and update the GUI.
+    serviceSpeaker();
     renderDisplay();
 }
