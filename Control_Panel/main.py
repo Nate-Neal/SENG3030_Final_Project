@@ -1,3 +1,9 @@
+# File: main.py
+# Project: SENG3030 Final Project - IoT Prototype
+# Description: This file creates the Control Panel interface.
+#              It connects to MQTT, displays discovered topics,
+#              lets users select devices and request subscriptions,
+#              and displays connection messages.
 import json
 import queue
 import tkinter as tk
@@ -9,6 +15,11 @@ from mqtt_client import MQTTClient
 
 class ControlPanel:
 
+    # FUNCTION      : __init__
+    # DESCRIPTION   : Initializes the Control Panel, loads settings,
+    #                 creates the interface, and prepares MQTT communication.
+    # PARAMETERS    : root - Main Tkinter window.
+    # RETURNS       : None
     def __init__(self, root):
         self.root = root
         self.root.title("SENG3030 - IoT Control Panel")
@@ -33,12 +44,20 @@ class ControlPanel:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(100, self.process_events)
 
+    # FUNCTION      : load_config
+    # DESCRIPTION   : Reads the Control Panel settings from config.json.
+    # PARAMETERS    : None
+    # RETURNS       : dict - Configuration settings.
     def load_config(self):
         config_path = Path(__file__).parent / "config.json"
 
         with open(config_path, "r", encoding="utf-8") as file:
             return json.load(file)
 
+    # FUNCTION      : create_widgets
+    # DESCRIPTION   : Creates the interface elements for the Control Panel.
+    # PARAMETERS    : None
+    # RETURNS       : None
     def create_widgets(self):
 
         container = ttk.Frame(self.root, padding=20)
@@ -188,6 +207,11 @@ class ControlPanel:
         )
         self.log.pack(fill="x")
 
+    # FUNCTION      : connect
+    # DESCRIPTION   : Attempts to connect to the MQTT broker
+    #                 and displays an error if connection fails.
+    # PARAMETERS    : None
+    # RETURNS       : None
     def connect(self):
         try:
             self.status_var.set("Connecting...")
@@ -196,16 +220,33 @@ class ControlPanel:
             self.status_var.set("Connection failed")
             messagebox.showerror("Connection Error", str(error))
 
+    # FUNCTION      : disconnect
+    # DESCRIPTION   : Disconnects from MQTT and updates the connection status.
+    # PARAMETERS    : None
+    # RETURNS       : None
     def disconnect(self):
         self.mqtt.disconnect()
         self.status_var.set("Disconnected")
 
+    # FUNCTION      : receive_topic
+    # DESCRIPTION   : Adds a received MQTT topic to the event queue.
+    # PARAMETERS    : topic - MQTT topic received.
+    # RETURNS       : None
     def receive_topic(self, topic):
         self.events.put(("topic", topic))
 
+    # FUNCTION      : update_status
+    # DESCRIPTION   : Adds a connection status message to the event queue.
+    # PARAMETERS    : status - Current connection status.
+    # RETURNS       : None
     def update_status(self, status):
         self.events.put(("status", status))
 
+    # FUNCTION      : process_events
+    # DESCRIPTION   : Processes queued MQTT events and updates the interface.
+    #                 It checks for new events every 100 milliseconds.
+    # PARAMETERS    : None
+    # RETURNS       : None
     def process_events(self):
         while True:
             try:
@@ -222,11 +263,20 @@ class ControlPanel:
 
         self.root.after(100, self.process_events)
 
+    # FUNCTION      : add_topic
+    # DESCRIPTION   : Adds a newly discovered MQTT topic to the topic list.
+    #                 Duplicate topics are ignored.
+    # PARAMETERS    : topic - MQTT topic to add.
+    # RETURNS       : None
     def add_topic(self, topic):
         if topic not in self.topics:
             self.topics.add(topic)
             self.topic_list.insert(tk.END, topic)
 
+    # FUNCTION      : select_topic
+    # DESCRIPTION   : Handles the selection of an MQTT topic from the list.
+    # PARAMETERS    : event - Tkinter event object.
+    # RETURNS       : None
     def select_topic(self, event):
         selection = self.topic_list.curselection()
 
@@ -234,12 +284,24 @@ class ControlPanel:
             topic = self.topic_list.get(selection[0])
             self.topic_var.set(topic)
 
+    # FUNCTION      : subscribe
+    # DESCRIPTION   : Requests a subscription for the selected device and topic.
+    # PARAMETERS    : None
+    # RETURNS       : None
     def subscribe(self):
         self.send_subscription_command("subscribe")
 
+    # FUNCTION      : unsubscribe
+    # DESCRIPTION   : Requests removal of a subscription from the selected device.
+    # PARAMETERS    : None
+    # RETURNS       : None
     def unsubscribe(self):
         self.send_subscription_command("unsubscribe")
 
+    # FUNCTION      : send_subscription_command
+    # DESCRIPTION   : Sends a subscription or unsubscription command to the MQTT broker.
+    # PARAMETERS    : action - Either "subscribe" or "unsubscribe".
+    # RETURNS       : None
     def send_subscription_command(self, action):
         device = self.device_var.get()
         topic = self.topic_var.get().strip()
@@ -268,13 +330,21 @@ class ControlPanel:
 
         except Exception as error:
             messagebox.showerror("MQTT Error", str(error))
-
+    # FUNCTION      : write_log
+    # DESCRIPTION   : Adds a message to the activity log
+    #                 and scrolls to the latest entry.
+    # PARAMETERS    : message - Text to display in the log.
+    # RETURNS       : None
     def write_log(self, message):
         self.log.configure(state="normal")
         self.log.insert(tk.END, message + "\n")
         self.log.see(tk.END)
         self.log.configure(state="disabled")
 
+    # FUNCTION      : close
+    # DESCRIPTION   : Disconnects from MQTT and closes the Control Panel.
+    # PARAMETERS    : None
+    # RETURNS       : None
     def close(self):
         self.mqtt.disconnect()
         self.root.destroy()
