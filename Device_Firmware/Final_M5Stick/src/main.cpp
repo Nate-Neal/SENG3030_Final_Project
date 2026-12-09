@@ -146,6 +146,36 @@ bool validTopicFilter(const String& topic)
 }
 
 
+// Match topic levels, including MQTT + and terminal # wildcards.
+bool topicMatches(const String& filter, const String& topic)
+{
+    size_t f = 0;
+    size_t t = 0;
+    while (true)
+    {
+        int fe = filter.indexOf('/', f);
+        int te = topic.indexOf('/', t);
+        String fl = fe < 0 ? filter.substring(f) : filter.substring(f, fe);
+        String tl = te < 0 ? topic.substring(t) : topic.substring(t, te);
+
+        if (fl == "#") return true;
+        if (fl != "+" && fl != tl) return false;
+        if (fe < 0) return te < 0;
+        if (te < 0) return filter.substring(fe + 1) == "#";
+        f = fe + 1;
+        t = te + 1;
+    }
+}
+
+bool isRequested(const String& topic)
+{
+    for (const String& filter : activeSubscriptions)
+    {
+        if (topicMatches(filter, topic)) return true;
+    }
+    return false;
+}
+
 // FUNCTION      : subscribeToTopic
 // DESCRIPTION   : Subscribes to a requested MQTT topic.
 // PARAMETERS    : const String& topic - Requested filter.
@@ -198,10 +228,14 @@ void unsubscribeFromTopic(const String& topic)
             {
                 activeSubscriptions.erase(it);
 
-                displayLocked = false;
-                displayedTopic = "";
-                displayedValue = "";
-                displayDirty = true;
+                // Keep displaying the topic if another filter still matches it.
+                if (!isRequested(displayedTopic))
+                {
+                    displayLocked = false;
+                    displayedTopic = "";
+                    displayedValue = "";
+                    displayDirty = true;
+                }
 
                 Serial.print("Unsubscribe requested: ");
                 Serial.println(topic);
@@ -233,6 +267,9 @@ void restoreSubscriptions()
 }
 
 
+void receiveAudio(const String& topic, const uint8_t* data,
+                  unsigned int length);
+
 // FUNCTION      : onMqttMessage
 // DESCRIPTION   : Processes incoming MQTT commands
 //                 and sensor readings.
@@ -244,18 +281,27 @@ void onMqttMessage(char* topic, byte* payload,
 {
     String receivedTopic = String(topic);
 
-    // Binary audio will be handled separately.
-    if (receivedTopic.endsWith("/mic/bytes"))
-    {
-        return;
-    }
-
     bool isCommand =
         receivedTopic == commandTopic("subscribe") ||
         receivedTopic == commandTopic("unsubscribe");
 
     if (isCommand && (length == 0 || length > 240))
     {
+        return;
+    }
+
+    // Ignore messages not covered by any currently requested filter.
+    if (!isCommand && (!isRequested(receivedTopic) ||
+        receivedTopic.endsWith("/subscribe") ||
+        receivedTopic.endsWith("/unsubscribe")))
+    {
+        return;
+    }
+
+    // Binary audio must not be converted to a text String.
+    if (!isCommand && receivedTopic.endsWith("/mic/bytes"))
+    {
+        receiveAudio(receivedTopic, payload, length);
         return;
     }
 
@@ -664,7 +710,8 @@ static bool beepPending = false;
 static bool speakerActive = false;
 static bool resumeMic = false;
 static bool speakerWarned = false;
-static unsigned long beepStarted = 0;
+static unsigned long speakerStarted = 0;
+static unsigned long speakerMinMs = 0;
 static bool recordingRequested = false;
 
 // FUNCTION      : startSpeaker
@@ -732,41 +779,274 @@ void finishSpeaker()
 }
 
 
+// Receive 16-bit, mono, 16 kHz PCM using the team's agreed chunk format.
+// Two fixed-size buffers let one recording play while another is received.
+static constexpr size_t AUDIO_HEADER_BYTES = 8;
+static constexpr size_t RX_MAX_CHUNKS = 32;
+static constexpr size_t RX_MAX_BYTES = RX_MAX_CHUNKS * AUDIO_CHUNK_BYTES;
+static constexpr size_t RX_SLOT_COUNT = 2;
+static constexpr unsigned long RX_TIMEOUT_MS = 8000;
+static_assert(RX_MAX_CHUNKS == 32, "The chunk bitmap uses 32 bits");
+
+enum class AudioState { Empty, Receiving, Ready, Playing, Consumed };
+
+struct AudioAssembly
+{
+    String topic;
+    uint32_t id = 0;
+    uint16_t total = 0;
+    uint32_t received = 0;
+    size_t lastLength = 0;
+    unsigned long touched = 0;
+    AudioState state = AudioState::Empty;
+    int16_t samples[RX_MAX_BYTES / sizeof(int16_t)];
+};
+
+static AudioAssembly audioSlots[RX_SLOT_COUNT];
+static AudioAssembly* playingClip = nullptr;
+
+size_t clipByteCount(const AudioAssembly& clip)
+{
+    return (clip.total - 1) * AUDIO_CHUNK_BYTES + clip.lastLength;
+}
+
+// FUNCTION      : expireAudio
+// DESCRIPTION   : Drops incomplete clips after a timeout and frees
+//                 clips whose topics are no longer subscribed.
+void expireAudio(unsigned long now)
+{
+    for (AudioAssembly& clip : audioSlots)
+    {
+        if (clip.state == AudioState::Empty ||
+            clip.state == AudioState::Playing)
+        {
+            continue;
+        }
+
+        if (!isRequested(clip.topic) ||
+            ((clip.state == AudioState::Receiving ||
+              clip.state == AudioState::Consumed) &&
+             now - clip.touched >= RX_TIMEOUT_MS))
+        {
+            if (clip.state == AudioState::Receiving)
+            {
+                Serial.println("Audio: incomplete recording discarded");
+            }
+            clip.state = AudioState::Empty;
+        }
+    }
+}
+
+// FUNCTION      : receiveAudio
+// DESCRIPTION   : Decodes the little-endian chunk header, validates
+//                 message bounds, and reconstructs PCM by chunk index.
+void receiveAudio(const String& topic, const uint8_t* data,
+                  unsigned int length)
+{
+    if (length <= AUDIO_HEADER_BYTES ||
+        length > AUDIO_HEADER_BYTES + AUDIO_CHUNK_BYTES)
+    {
+        Serial.println("Audio: invalid packet length");
+        return;
+    }
+
+    const uint32_t id = static_cast<uint32_t>(data[0]) |
+                        (static_cast<uint32_t>(data[1]) << 8) |
+                        (static_cast<uint32_t>(data[2]) << 16) |
+                        (static_cast<uint32_t>(data[3]) << 24);
+    const uint16_t index = data[4] | (static_cast<uint16_t>(data[5]) << 8);
+    const uint16_t total = data[6] | (static_cast<uint16_t>(data[7]) << 8);
+    const size_t count = length - AUDIO_HEADER_BYTES;
+
+    // Only the final chunk can be short. PCM samples are two bytes each.
+    if (total == 0 || total > RX_MAX_CHUNKS || index >= total ||
+        count % sizeof(int16_t) != 0 ||
+        (index + 1 < total && count != AUDIO_CHUNK_BYTES))
+    {
+        Serial.println("Audio: invalid chunk header or PCM length");
+        return;
+    }
+
+    unsigned long now = millis();
+    expireAudio(now);
+    AudioAssembly* clip = nullptr;
+
+    // Recording IDs are only unique per source topic.
+    for (AudioAssembly& candidate : audioSlots)
+    {
+        if (candidate.state != AudioState::Empty &&
+            candidate.topic == topic && candidate.id == id)
+        {
+            clip = &candidate;
+            break;
+        }
+    }
+
+    if (clip == nullptr)
+    {
+        for (AudioAssembly& candidate : audioSlots)
+        {
+            if (candidate.state == AudioState::Empty)
+            {
+                clip = &candidate;
+                break;
+            }
+        }
+
+        if (clip == nullptr)
+        {
+            for (AudioAssembly& candidate : audioSlots)
+            {
+                if (candidate.state == AudioState::Consumed)
+                {
+                    clip = &candidate;
+                    break;
+                }
+            }
+        }
+
+        // Never overwrite a complete, playing, or incomplete active buffer.
+        if (clip == nullptr)
+        {
+            Serial.println("Audio: receiver buffers busy");
+            return;
+        }
+
+        clip->topic = topic;
+        clip->id = id;
+        clip->total = total;
+        clip->received = 0;
+        clip->lastLength = 0;
+        clip->touched = now;
+        clip->state = AudioState::Receiving;
+    }
+
+    if (clip->state != AudioState::Receiving || clip->total != total)
+    {
+        return;
+    }
+
+    const uint32_t bit = uint32_t(1) << index;
+    if (clip->received & bit) return; // Ignore a duplicate chunk.
+
+    uint8_t* destination = reinterpret_cast<uint8_t*>(clip->samples);
+    memcpy(destination + index * AUDIO_CHUNK_BYTES,
+           data + AUDIO_HEADER_BYTES, count);
+    if (index + 1 == total) clip->lastLength = count;
+    clip->received |= bit;
+    clip->touched = now;
+
+    Serial.printf("Audio: received chunk %u/%u (ID %lu)\n",
+                  (unsigned)(index + 1), (unsigned)total, (unsigned long)id);
+
+    const uint32_t all = total == RX_MAX_CHUNKS
+        ? UINT32_MAX : (uint32_t(1) << total) - 1;
+    if (clip->received != all) return;
+
+    clip->state = AudioState::Ready;
+    const size_t bytes = clipByteCount(*clip);
+    Serial.printf("Audio: assembled %u bytes from %u chunks (ID %lu)\n",
+                  (unsigned)bytes, (unsigned)total, (unsigned long)id);
+
+    // Audio playback is independent of the screen lock.
+    // The unchanged /mic/meta text is displayed by the normal MQTT callback.
+    if (!displayLocked || displayedTopic == topic)
+    {
+        displayedTopic = topic;
+        displayedValue = String((unsigned)bytes) + " bytes";
+        displayLocked = true;
+        displayDirty = true;
+    }
+}
+
 // FUNCTION      : serviceSpeaker
-// DESCRIPTION   : Plays a short notification without blocking the loop.
-//                 Waits for the current recording to finish first.
+// DESCRIPTION   : Plays queued beeps and complete PCM recordings.
+//                 Keeps sample storage intact until playback ends.
 // RETURNS       : void
 void serviceSpeaker()
 {
+    unsigned long now = millis();
+    expireAudio(now);
+
     if (speakerActive)
     {
         if (M5.Speaker.isPlaying() ||
-            millis() - beepStarted < BEEP_DURATION_MS + BEEP_DRAIN_MS)
+            now - speakerStarted < speakerMinMs)
         {
             return;
         }
 
         finishSpeaker();
-    }
-
-    if (!beepPending || micPending)
-    {
-        return;
-    }
-
-    beepPending = false;
-    if (startSpeaker())
-    {
-        if (M5.Speaker.tone(BEEP_FREQUENCY_HZ, BEEP_DURATION_MS))
+        if (playingClip != nullptr)
         {
-            beepStarted = millis();
-            Serial.println("Shake: notification beep queued");
+            playingClip->state = AudioState::Consumed;
+            playingClip->touched = millis();
+            playingClip = nullptr;
+            Serial.println("Audio: playback completed");
         }
-        else
+    }
+
+    // Never stop the microphone while it is filling a recording.
+    if (micPending) return;
+
+    if (beepPending)
+    {
+        beepPending = false;
+        if (startSpeaker())
         {
+            if (M5.Speaker.tone(BEEP_FREQUENCY_HZ, BEEP_DURATION_MS))
+            {
+                speakerStarted = millis();
+                speakerMinMs = BEEP_DURATION_MS + BEEP_DRAIN_MS;
+                Serial.println("Shake: notification beep queued");
+                return;
+            }
+
             Serial.println("Shake: beep failed");
             finishSpeaker();
         }
+    }
+
+    // Select the oldest completed recording so playback follows arrival order.
+    AudioAssembly* next = nullptr;
+    for (AudioAssembly& clip : audioSlots)
+    {
+        if (clip.state == AudioState::Ready &&
+            isRequested(clip.topic) &&
+            (next == nullptr || now - clip.touched > now - next->touched))
+        {
+            next = &clip;
+        }
+    }
+
+    if (next == nullptr) return;
+
+    const size_t bytes = clipByteCount(*next);
+    const size_t samples = bytes / sizeof(int16_t);
+    if (!startSpeaker())
+    {
+        next->state = AudioState::Consumed;
+        next->touched = millis();
+        Serial.println("Audio: assembled but speaker unavailable");
+        return;
+    }
+
+    if (M5.Speaker.playRaw(next->samples, samples, AUDIO_SAMPLE_RATE, false))
+    {
+        next->state = AudioState::Playing;
+        playingClip = next;
+        speakerStarted = millis();
+        speakerMinMs = (samples * 1000UL + AUDIO_SAMPLE_RATE - 1) /
+                       AUDIO_SAMPLE_RATE + BEEP_DRAIN_MS;
+        Serial.printf("Audio: playback started (%u samples, %u Hz)\n",
+                      (unsigned)samples, (unsigned)AUDIO_SAMPLE_RATE);
+    }
+    else
+    {
+        finishSpeaker();
+        next->state = AudioState::Consumed;
+        next->touched = millis();
+        Serial.println("Audio: playback failed");
     }
 }
 
