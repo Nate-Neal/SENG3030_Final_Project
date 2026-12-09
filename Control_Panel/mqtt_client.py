@@ -1,5 +1,7 @@
 # File: mqtt_client.py
 # Project: SENG3030 Final Project - IoT Prototype
+# Programmer: Toro-Abasi Udo, Nathanael A. Tsyaem
+# First Version: November 6, 2026
 # Description: This file manages MQTT communication for the Control Panel.
 #              It connects to the broker, discovers MQTT topics, sends
 #              subscription commands, and reports connection status.

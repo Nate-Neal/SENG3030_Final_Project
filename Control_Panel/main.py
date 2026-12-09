@@ -1,5 +1,7 @@
 # File: main.py
 # Project: SENG3030 Final Project - IoT Prototype
+# Programmer: Toro-Abasi Udo, Nathanael A. Tsyaem
+# First Version: November 6, 2026
 # Description: This file creates the Control Panel interface.
 #              It connects to MQTT, displays discovered topics,
 #              lets users select devices and request subscriptions,
