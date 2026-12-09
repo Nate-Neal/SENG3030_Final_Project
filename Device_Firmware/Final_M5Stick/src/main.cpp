@@ -1,11 +1,12 @@
 // File: main.cpp
-// Project: SENG3030 Assignment 4 (Acquisition Device)
+// Project: SENG3030 Final Project - IoT Prototype
+// Original baseline: Assignment 4
 // Programmer: Toro-Abasi Udo, Nathanael A. Tsyaem
 // First Version: November 6, 2026
-// Description: This file contains the main program for the acquisition
-//              device. It reads environmental, motion, battery, button,
-//              and microphone data from the M5Stick-C and publishes
-//              the readings to an MQTT broker.
+// Description: This program collects sensor readings and sends them
+//              through MQTT. It also records and transmits audio,
+//              receives subscribed MQTT messages, updates the display,
+//              and manages audio playback.
 
 #include <M5Unified.h>
 #include <M5UnitENV.h>
@@ -167,6 +168,11 @@ bool topicMatches(const String& filter, const String& topic)
     }
 }
 
+// FUNCTION      : isRequested
+// DESCRIPTION   : Checks whether an incoming MQTT topic matches
+//                 any of the active subscriptions.
+// PARAMETERS    : const String& topic - Topic to check.
+// RETURNS       : bool - True if the topic is requested.
 bool isRequested(const String& topic)
 {
     for (const String& filter : activeSubscriptions)
@@ -487,7 +493,11 @@ bool publishNumber(const char* suffix, float value)
     );
 }
 
-
+// FUNCTION      : publishAudioMetadata
+// DESCRIPTION   : Sends the total number of recorded audio bytes
+//                 to the microphone metadata MQTT topic.
+// PARAMETERS    : size_t byteCount - Number of audio bytes.
+// RETURNS       : bool - True if MQTT accepts the message.
 bool publishAudioMetadata(size_t byteCount)
 {
     if (!mqtt.connected())
@@ -805,6 +815,11 @@ struct AudioAssembly
 static AudioAssembly audioSlots[RX_SLOT_COUNT];
 static AudioAssembly* playingClip = nullptr;
 
+// FUNCTION      : clipByteCount
+// DESCRIPTION   : Calculates the total number of audio bytes
+//                 received for a completed recording.
+// PARAMETERS    : const AudioAssembly& clip - Audio recording.
+// RETURNS       : size_t - Total audio bytes.
 size_t clipByteCount(const AudioAssembly& clip)
 {
     return (clip.total - 1) * AUDIO_CHUNK_BYTES + clip.lastLength;
@@ -1108,10 +1123,9 @@ void pollShake(unsigned long now)
 
 
 // FUNCTION      : publishReadings
-// DESCRIPTION   : Collects available environmental, motion, battery,
-//                 button, and microphone readings. Each reading is
-//                 published to its corresponding MQTT topic.
-//                 The function also reports publication statistics.
+// DESCRIPTION   : Collects environmental, motion, battery, button,
+//                 and uptime readings and publishes them through MQTT.
+//                 It also reports the number of successful publications.
 // PARAMETERS    : None
 // RETURNS       : void
 void publishReadings()
@@ -1406,7 +1420,9 @@ void loop()
         else
         {
             micSamplesReady.store(false, std::memory_order_release);
-
+            // Ref: SENG3030 Lab 4 - Microphone and Speaker,
+            // microphone recording example.
+            // Adaptation: Record 8000 samples at 16000 Hz for MQTT transmission.
             if (M5.Mic.record(
                     micSamples,
                     AUDIO_SAMPLE_COUNT,
@@ -1454,7 +1470,8 @@ void loop()
             "Audio: %u chunks needed\n",
             (unsigned)totalChunks
         );
-
+        // Give each recording an ID so the receiver can identify
+        // which audio chunks belong to the same recording.
         static uint32_t recordingId = 0;
         recordingId++;
         String audioTopic = baseTopic + "mic/bytes";
@@ -1468,6 +1485,9 @@ void loop()
             {
                 chunkBytes = AUDIO_CHUNK_BYTES;
             }
+            // Each packet contains an 8-byte header followed by audio data.
+            // The header stores the recording ID, chunk number, and total chunks.
+            // This is our team's custom format for sending audio through MQTT.
             uint8_t packet[8 + AUDIO_CHUNK_BYTES] = {0};
 
             for (int b = 0; b < 4; b++)
@@ -1478,7 +1498,7 @@ void loop()
             packet[5] = (i >> 8) & 0xFF;
             packet[6] = totalChunks & 0xFF;
             packet[7] = (totalChunks >> 8) & 0xFF;
-
+            // Copy the current audio chunk after the packet header.
             memcpy(
                 packet + 8,
                 reinterpret_cast<const uint8_t*>(micSamples) + startByte,
@@ -1511,7 +1531,7 @@ void loop()
                 packetSize
             );
 
-            mqtt.loop();
+            mqtt.loop(); // Continue processing MQTT communication while sending audio.
         }
         Serial.printf(
             "Audio: published %u/%u chunks\n",
